@@ -7,7 +7,10 @@ import eccodes as ec
 from ecmwf_basis import PARAMETERS, GEBIEDEN, gebied, int16, reken
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 1
+VERSIE = 2
+# alleen GFS levert zicht (in meters)
+PARAMETERS = {**PARAMETERS,
+              "zicht": ("Zicht", "m", 1, "gewoon", ["vis"], None)}
 BASIS = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
 STAPPEN = list(range(0, 145, 3)) + list(range(150, 385, 6))
 
@@ -25,6 +28,7 @@ VELDEN = {
     ("t", 850): r":TMP:850 mb:",
     ("u", 300): r":UGRD:300 mb:",
     ("v", 300): r":VGRD:300 mb:",
+    ("vis", None): r":VIS:surface:",
     ("msl", None): r":PRMSL:mean sea level:",
     ("gh", 500): r":HGT:500 mb:",
 }
