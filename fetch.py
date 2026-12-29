@@ -7,7 +7,7 @@ import eccodes as ec
 from ecmwf_basis import PARAMETERS, GEBIEDEN, gebied, int16, reken
 
 SITE = os.environ.get("SITE", "")
-VERSIE = 2
+VERSIE = 3
 # alleen GFS levert zicht (in meters)
 PARAMETERS = {**PARAMETERS,
               "zicht": ("Zicht", "m", 1, "gewoon", ["vis"], None)}
@@ -31,7 +31,28 @@ VELDEN = {
     ("vis", None): r":VIS:surface:",
     ("msl", None): r":PRMSL:mean sea level:",
     ("gh", 500): r":HGT:500 mb:",
+    ("gh", 100): r":HGT:100 mb:",
+    ("gh", 50): r":HGT:50 mb:",
 }
+
+
+# polair- en vortexkaart: heel rond, 90 t/m 10 graden N (om de 5), lengte om de 15
+P_LAT = list(range(90, 9, -5))
+P_LON = list(range(0, 360, 15))
+P_VELDEN = [("msl", None), ("gh", 500), ("gh", 100), ("gh", 50)]
+
+
+def schrijf_pool(velden, stappen):
+    """velden: {(code, vlak, stap): raster}. Geeft de stappen die compleet zijn."""
+    os.makedirs("site/pool", exist_ok=True)
+    klaar = []
+    for s in stappen:
+        if all((c, v, s) in velden for c, v in P_VELDEN):
+            delen = [velden[(c, v, s)] / (10 if c == "msl" else 1) for c, v in P_VELDEN]
+            with open(f"site/pool/{s:03d}.bin", "wb") as f:
+                f.write(b"".join(int16(d) for d in delen))
+            klaar.append(s)
+    return klaar
 
 
 def get(url, bereik=None):
@@ -126,7 +147,10 @@ def stap(t, s):
     regels = get(url + ".idx").decode().splitlines()
     begin = [int(r.split(":")[1]) for r in regels]
     uit = {}
+    wil = s % 12 == 0 and s <= 240
     for sleutel, patroon in VELDEN.items():
+        if sleutel in P_VELDEN[2:] and not wil:
+            continue
         i = next((i for i, r in enumerate(regels) if re.search(patroon, r)), None)
         if i is None:
             continue
@@ -140,6 +164,9 @@ def stap(t, s):
                         longitude=np.arange(nx) * 360 / nx))
         ec.codes_release(g)
         uit[sleutel] = {n: gebied(da, n).load() for n in GEBIEDEN}
+        if wil and sleutel in P_VELDEN:
+            uit[sleutel + (s,)] = da.sel(latitude=P_LAT, longitude=P_LON,
+                                         method="nearest").values
     print("stap", s, flush=True)
     return uit
 
@@ -208,6 +235,9 @@ def main():
     info = dict(run=naam, binnen=binnen, eerste=eerste or binnen,
                 versie=VERSIE, stappen=alle_stappen, runs=runs, nieuw=len(stappen), **gebieden["groot"],
                 gebieden=gebieden, parameters=klaar)
+    velden = {k: v for d in data for k, v in d.items() if len(k) == 3}
+    wil = [s for s in stappen if s % 12 == 0 and s <= 240]
+    info["pool"] = dict(stappen=schrijf_pool(velden, wil))
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
     print("Klaar:", naam, len(klaar), "parameters")
