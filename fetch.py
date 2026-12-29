@@ -1,5 +1,5 @@
 # GFS (NOAA, via AWS) in hetzelfde formaat als de ECMWF-data.
-import json, os, re, time, urllib.request
+import calendar, json, os, re, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import xarray as xr
@@ -9,7 +9,7 @@ from ecmwf_basis import PARAMETERS, GEBIEDEN, gebied, int16, reken
 SITE = os.environ.get("SITE", "")
 VERSIE = 1
 BASIS = "https://noaa-gfs-bdp-pds.s3.amazonaws.com"
-STAPPEN = list(range(0, 145, 3)) + list(range(150, 241, 6))
+STAPPEN = list(range(0, 145, 3)) + list(range(150, 385, 6))
 
 # (ECMWF-code, drukvlak): zoekpatroon in het .idx-bestand van GFS
 VELDEN = {
@@ -46,16 +46,75 @@ def pad(t, s):
     return f"{BASIS}/gfs.{d}/{u}/atmos/gfs.t{u}z.pgrb2.0p25.f{s:03d}"
 
 
+def vul_aan(oud, naam, stappen, klaar):
+    """Stappen die nog niet binnen zijn komen uit de vorige run (van de eigen site)."""
+    def tijd(r):
+        return calendar.timegm(time.strptime(r[:13], "%Y-%m-%dT%H"))
+
+    def haal(pad):
+        url = f"{SITE}/{pad}?v={oud['binnen']}"
+        return urllib.request.urlopen(url, timeout=30).read()
+
+    verschil = (tijd(naam) - tijd(oud["run"])) // 3600
+    runs = oud.get("runs") or [oud["run"]] * len(oud["stappen"])
+    kandidaten = [(h - verschil, h, r) for h, r in zip(oud["stappen"], runs)
+                  if h - verschil > stappen[-1]]
+
+    def paden(h):
+        return [f"{h:03d}.bin"] + [f"d/{g}/{p}/{h:03d}.bin"
+                                   for g in GEBIEDEN for p in klaar]
+
+    def download(k):
+        try:
+            return k, [haal(p) for p in paden(k[1])]
+        except Exception:
+            return k, None
+
+    alle, alle_runs, vorige = list(stappen), [naam] * len(stappen), stappen[-1]
+    with ThreadPoolExecutor(8) as pool:
+        for (nieuw, was, r), inhoud in pool.map(download, kandidaten):
+            if inhoud is None:
+                continue
+            i = oud["stappen"].index(was)
+            oude_duur = was - oud["stappen"][i - 1] if i else nieuw - vorige
+            for pad, data in zip(paden(nieuw), inhoud):
+                if "/neerslag/" in pad or "/sneeuw/" in pad:
+                    # hoeveelheid aanpassen aan de lengte van de tijdstap
+                    w = np.frombuffer(data, "<i2").astype("float32")
+                    w[w == -32768] = np.nan
+                    data = int16(w * (nieuw - vorige) / oude_duur)
+                os.makedirs(os.path.dirname("site/" + pad), exist_ok=True)
+                with open("site/" + pad, "wb") as f:
+                    f.write(data)
+            alle.append(nieuw)
+            alle_runs.append(r)
+            vorige = nieuw
+    return alle, alle_runs
+
+
+def bestaat(t, s):
+    try:
+        urllib.request.urlopen(pad(t, s) + ".idx", timeout=30).close()
+        return True
+    except Exception:
+        return False
+
+
 def nieuwste():
-    """Nieuwste run waarvan ook de laatste stap er al is."""
+    """Nieuwste run en de stappen die daarvan al online staan."""
     nu = int(time.time()) // 21600 * 21600
     for t in range(nu, nu - 5 * 21600, -21600):
-        try:
-            urllib.request.urlopen(pad(t, STAPPEN[-1]) + ".idx", timeout=30)
-            return t
-        except Exception:
-            pass
-    raise SystemExit("Geen complete GFS-run gevonden")
+        if not bestaat(t, 6):
+            continue
+        laag, hoog = STAPPEN.index(6), len(STAPPEN) - 1
+        while laag < hoog:
+            mid = (laag + hoog + 1) // 2
+            if bestaat(t, STAPPEN[mid]):
+                laag = mid
+            else:
+                hoog = mid - 1
+        return t, STAPPEN[:laag + 1]
+    raise SystemExit("Geen GFS-run gevonden")
 
 
 def stap(t, s):
@@ -82,18 +141,24 @@ def stap(t, s):
 
 
 def main():
-    t = nieuwste()
+    t, stappen = nieuwste()
     naam = time.strftime("%Y-%m-%dT%H:00Z", time.gmtime(t))
+    eerste, vorig = None, None
     try:
         oud = json.load(urllib.request.urlopen(f"{SITE}/index.json?t={int(time.time())}", timeout=20))
-        if oud["run"] == naam and oud.get("versie") == VERSIE:
+        if oud.get("versie") == VERSIE:
+            vorig = oud
+        if oud["run"] == naam:
+            eerste = oud.get("eerste", oud.get("binnen"))
+        if (oud["run"] == naam and oud.get("nieuw", len(oud["stappen"])) >= len(stappen)
+                and oud.get("versie") == VERSIE):
             print("Geen nieuwe run:", naam)
             return False
     except Exception as e:
         print("Nog geen eerdere gegevens:", e)
 
     with ThreadPoolExecutor(8) as pool:
-        data = list(pool.map(lambda s: stap(t, s), STAPPEN))
+        data = list(pool.map(lambda s: stap(t, s), stappen))
     vorm = {n: data[1][("2t", None)][n] for n in GEBIEDEN}
 
     def reeks(sleutel, g):
@@ -105,13 +170,13 @@ def main():
 
     def schrijf(map_, i, inhoud):
         os.makedirs(map_, exist_ok=True)
-        with open(f"{map_}/{STAPPEN[i]:03d}.bin", "wb") as f:
+        with open(f"{map_}/{stappen[i]:03d}.bin", "wb") as f:
             f.write(inhoud)
 
     msl, gh = reeks(("msl", None), "groot"), reeks(("gh", 500), "groot")
     if np.isnan(msl).any() or np.isnan(gh).any():
         raise SystemExit("drukkaart is niet compleet")
-    for i in range(len(STAPPEN)):
+    for i in range(len(stappen)):
         schrijf("site", i, int16(msl[i] / 10) + int16(gh[i]))
 
     klaar = {}
@@ -122,7 +187,7 @@ def main():
         for g in GEBIEDEN:
             w = reken(soort, [reeks((c, vlak), g) for c in codes],
                       "%" if soort == "procent" else "")
-            for i in range(len(STAPPEN)):
+            for i in range(len(stappen)):
                 schrijf(f"site/d/{g}/{p}", i, int16(w[i] * schaal))
         klaar[p] = dict(titel=titel, eenheid=eenheid, schaal=schaal)
 
@@ -132,8 +197,12 @@ def main():
                     ny=da.sizes["latitude"], nx=da.sizes["longitude"])
 
     gebieden = {g: raster(vorm[g]) for g in GEBIEDEN}
-    info = dict(run=naam, binnen=time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()),
-                versie=VERSIE, stappen=STAPPEN, **gebieden["groot"],
+    alle_stappen, runs = list(stappen), [naam] * len(stappen)
+    if vorig:
+        alle_stappen, runs = vul_aan(vorig, naam, stappen, klaar)
+    binnen = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+    info = dict(run=naam, binnen=binnen, eerste=eerste or binnen,
+                versie=VERSIE, stappen=alle_stappen, runs=runs, nieuw=len(stappen), **gebieden["groot"],
                 gebieden=gebieden, parameters=klaar)
     with open("site/index.json", "w") as f:
         json.dump(info, f, ensure_ascii=False)
