@@ -188,8 +188,23 @@ def main():
     except Exception as e:
         print("Nog geen eerdere gegevens:", e)
 
+    def probeer(s):
+        try:
+            return stap(t, s)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            print("stap", s, "staat nog niet online", flush=True)
+            return None
+
     with ThreadPoolExecutor(8) as pool:
-        data = list(pool.map(lambda s: stap(t, s), stappen))
+        data = list(pool.map(probeer, stappen))
+    if None in data:  # alleen de aaneengesloten stappen vanaf het begin
+        n = data.index(None)
+        data, stappen = data[:n], stappen[:n]
+        if n < 3:
+            print("Nog te weinig stappen, volgende keer opnieuw:", naam)
+            return False
     vorm = {n: data[1][("2t", None)][n] for n in GEBIEDEN}
 
     def reeks(sleutel, g):
