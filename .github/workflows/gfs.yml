@@ -7,6 +7,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: write
 concurrency:
   group: gfs
 jobs:
@@ -32,3 +33,14 @@ jobs:
           path: site
       - if: steps.haal.outputs.nieuw == 'ja'
         uses: actions/deploy-pages@v4
+      # run nog niet compleet? dan over 10 minuten zelf opnieuw starten
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          sleep 600
+          n=$(curl -sf "$SITE/index.json?t=$(date +%s)" | jq '.nieuw // 0')
+          if [ "${n:-999}" -lt 89 ]; then
+            gh workflow run "$GITHUB_WORKFLOW" --ref "$GITHUB_REF_NAME"
+          fi
